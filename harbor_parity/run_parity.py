@@ -11,12 +11,19 @@ Every step mirrors what Harbor does for one trial:
    same output-file sentence the adapter's instruction.md uses.
 3. Environment: a fresh container per problem from the adapter's task image
    (environment/Dockerfile in this directory).
-4. Agent: the same install sequence and `codex exec` invocation as Harbor's
-   installed Codex agent (pinned version, same flags and config).
-5. Scoring: the agent's /app/answer.txt is copied out and scored on the host with
+4. Network: like the adapter's `[agent] network_mode = "allowlist"`, the agent
+   phase may reach only the model endpoint. Each problem's container shares the
+   network namespace of Harbor's own egress-control sidecar (the image Harbor
+   builds for Docker/Podman allowlists). Setup runs with open egress; right
+   before the agent runs, the sidecar's allowlist is set to the model host.
+5. Agent: the same install sequence and `codex exec` invocation as Harbor's
+   installed Codex agent (pinned version, same flags and config). With a
+   restricted network Harbor adds `-c web_search=disabled`, and so does this runner.
+6. Scoring: the agent's /app/answer.txt is copied out and scored on the host with
    ether0.model_prompts.extract_answer_loose and
    ether0.rewards.EVAL_FUNCTIONS[fxn](yhat, y=answer_info, test=True), exactly
-   as in ether0's published baseline.
+   as in ether0's published baseline. As in the adapter's verifier, an exception
+   during scoring leaves no reward (an infrastructure failure), not a 0.
 
 Credentials are read from the environment (OPENAI_API_KEY, OPENAI_BASE_URL) and
 are never written to the results directory.
@@ -33,6 +40,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from urllib.parse import urlparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,6 +65,9 @@ OUTPUT_FILE_INSTRUCTION = (
 )
 
 CODEX_HOME = "/installed-agent/codex-home"
+# Harbor egress-control sidecar (harbor/environments/docker/harbor-docker-egress-control-sidecar).
+EGRESS_ENTRYPOINT = "/opt/egress-sidecar/entrypoint.sh"
+EGRESS_READY_FILE = "/tmp/harbor-docker-egress-control-sidecar.ready"
 ANSWER_PATH = "/app/answer.txt"
 
 
@@ -150,6 +161,19 @@ class Runner:
             "  fi;"
             " done")
 
+    def start_egress_sidecar(self, egress: str) -> None:
+        """Start Harbor's egress-control sidecar with open egress (for setup)."""
+        self.sh([self.rt, "run", "-d", "--name", egress, "--init",
+                 "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW",
+                 "-e", "EGRESS_CONTROL_INITIAL_NETWORK_MODE=public",
+                 "--entrypoint", EGRESS_ENTRYPOINT, self.args.egress_image], timeout=300)
+        for _ in range(60):
+            if self.sh([self.rt, "exec", egress, "test", "-f", EGRESS_READY_FILE],
+                       check=False, timeout=30).returncode == 0:
+                return
+            time.sleep(1)
+        raise RuntimeError("egress-control sidecar did not become ready")
+
     def run_one(self, row: dict, out_dir: Path) -> TrialResult:
         fxn, answer_info, problem_type = row["solution"].split("!:!")
         name = f"ether0-parity-{row['id'][:8]}-{uuid.uuid4().hex[:6]}"
@@ -161,11 +185,16 @@ class Runner:
         env_args: list[str] = []
         for kv in self.container_env:
             env_args += ["-e", kv]
+        egress = f"{name}-egress"
+        base_url = os.environ.get("OPENAI_BASE_URL", "")
         try:
-            self.sh([self.rt, "run", "-d", "--name", name, *env_args, self.args.image,
+            net_args: list[str] = []
+            if self.args.agent_network == "allowlist":
+                self.start_egress_sidecar(egress)
+                net_args = ["--network", f"container:{egress}"]
+            self.sh([self.rt, "run", "-d", "--name", name, *net_args, *env_args, self.args.image,
                      "sleep", "infinity"], timeout=300)
             self.install_codex(name)
-            base_url = os.environ.get("OPENAI_BASE_URL", "")
             config_toml = f'openai_base_url = "{base_url}"\n' if base_url else ""
             self.exec_in(
                 name,
@@ -184,13 +213,18 @@ class Runner:
                 "--json "
                 "--enable unified_exec "
                 f"-c model_reasoning_effort={self.args.reasoning_effort} "
-                "-- "
+                + ("-c web_search=disabled " if self.args.agent_network == "allowlist" else "")
+                + "-- "
                 f"{shlex.quote(instruction)} "
                 "2>&1 </dev/null"
             )
             agent_env = {"CODEX_HOME": CODEX_HOME,
                          "OPENAI_API_KEY": os.environ["OPENAI_API_KEY"],
                          "OPENAI_BASE_URL": base_url}
+            if self.args.agent_network == "allowlist":
+                # Agent phase: only the model endpoint is reachable (as Harbor's allowlist).
+                host = urlparse(base_url or "https://api.openai.com/v1").hostname
+                self.sh([self.rt, "exec", egress, "network-policy", "allow", host], timeout=120)
             try:
                 proc = self.exec_in(name, cmd, env=agent_env,
                                     timeout=self.args.agent_timeout, check=False)
@@ -213,16 +247,18 @@ class Runner:
             (trial_dir / "answer.txt").write_text(response)
             yhat = extract_answer_loose(response)
             info = RewardFunctionInfo.model_validate(row["solution"])
+            reward_fn = EVAL_FUNCTIONS[info.fxn_name]
             try:
-                reward = float(EVAL_FUNCTIONS[info.fxn_name](yhat=yhat, y=info.answer_info,
-                                                            test=True)) if yhat else 0.0
-            except Exception as exc:  # same policy as the adapter's verifier
-                reward = 0.0
-                error = error or f"RewardFunctionError: {type(exc).__name__}"
+                reward = float(reward_fn(yhat=yhat, y=info.answer_info, test=True)) if yhat else 0.0
+            except Exception as exc:  # same policy as the adapter's verifier: no reward
+                reward = None
+                error = error or f"GradingError: {type(exc).__name__}: {str(exc)[:200]}"
         except Exception as exc:
             error = f"{type(exc).__name__}: {str(exc)[:300]}"
         finally:
             self.sh([self.rt, "rm", "-f", name], check=False, timeout=120)
+            if self.args.agent_network == "allowlist":
+                self.sh([self.rt, "rm", "-f", egress], check=False, timeout=120)
         result = TrialResult(row["id"], problem_type, reward, error, agent_rc,
                              round(time.time() - t0, 1), **usage)
         (trial_dir / "result.json").write_text(json.dumps(asdict(result), indent=2))
@@ -242,6 +278,13 @@ def main() -> None:
     p.add_argument("--runtime", default="docker", help="docker or podman")
     p.add_argument("--container-env", action="append",
                    help="KEY=VALUE passed to every container (e.g. proxy settings)")
+    p.add_argument("--agent-network", choices=["allowlist", "public"], default="allowlist",
+                   help="allowlist (default, as the adapter's task.toml): the agent phase "
+                        "reaches only the model endpoint and Codex web search is disabled")
+    p.add_argument("--egress-image", default=None,
+                   help="Harbor's egress-control sidecar image (built by Harbor for "
+                        "Docker/Podman allowlists, or from harbor/environments/docker/"
+                        "harbor-docker-egress-control-sidecar); required for --agent-network allowlist")
     p.add_argument("--n-concurrent", type=int, default=4)
     p.add_argument("--agent-timeout", type=float, default=1800.0)
     p.add_argument("--limit", type=int, default=None)
@@ -249,6 +292,8 @@ def main() -> None:
     p.add_argument("--parquet-path", type=Path, default=None)
     args = p.parse_args()
 
+    if args.agent_network == "allowlist" and not args.egress_image:
+        raise SystemExit("--agent-network allowlist needs --egress-image (Harbor's egress-control sidecar).")
     if not os.environ.get("OPENAI_API_KEY"):
         raise SystemExit("OPENAI_API_KEY must be set (and OPENAI_BASE_URL for a proxy).")
     rows = load_problems(args.parquet_path)
@@ -264,6 +309,8 @@ def main() -> None:
         "run_name": args.run_name, "started_at": datetime.now(timezone.utc).isoformat(),
         "model": args.model, "agent": f"codex@{args.codex_version}",
         "reasoning_effort": args.reasoning_effort, "image": args.image,
+        "agent_network": args.agent_network,
+        "web_search": "disabled" if args.agent_network == "allowlist" else "default",
         "agent_timeout_sec": args.agent_timeout, "n_problems": len(rows),
         "dataset": f"{HF_REPO_ID}@{HF_REVISION}",
     }
